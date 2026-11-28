@@ -785,11 +785,9 @@ void ToGLSL::CallHelper1Int(
     AddAssignPrologue(numParenthesis);
 }
 
-// Texel fetches etc need a dummy sampler (because glslang wants one, for Reasons(tm)).
-// Any non-shadow sampler will do, so try to get one from sampler registers. If the current shader doesn't have any, declare a dummy one.
+// Reuse a non-shadow sampler for texture queries, or use samplerless texture functions.
 std::string ToGLSL::GetVulkanDummySamplerName()
 {
-    std::string dummySmpName = "hlslcc_dummyPointClamp";
     if (!psContext->IsVulkan())
         return "";
 
@@ -804,16 +802,8 @@ std::string ToGLSL::GetVulkanDummySamplerName()
         smpIdx++;
     }
 
-    if (!psContext->psShader->m_DummySamplerDeclared)
-    {
-        GLSLCrossDependencyData::VulkanResourceBinding binding = psContext->psDependencies->GetVulkanResourceBinding(dummySmpName);
-        bstring code = bfromcstr("");
-        bformata(code, "layout(set = %d, binding = %d) uniform mediump sampler %s;", binding.set, binding.binding, dummySmpName.c_str());
-        DeclareExtraFunction(dummySmpName, code);
-        bdestroy(code);
-        psContext->psShader->m_DummySamplerDeclared = true;
-    }
-    return dummySmpName;
+    psContext->RequireExtension("GL_EXT_samplerless_texture_functions");
+    return "";
 }
 
 void ToGLSL::TranslateTexelFetch(
@@ -828,8 +818,8 @@ void ToGLSL::TranslateTexelFetch(
     std::string texName = ResourceName(psContext, RGROUP_TEXTURE, psInst->asOperands[2].ui32RegisterNumber, 0);
     const bool hasOffset = (psInst->bAddressOffset != 0);
 
-    // On Vulkan wrap the tex name with the sampler constructor
-    if (psContext->IsVulkan())
+    // Vulkan texel fetches do not need a sampler descriptor.
+    if (psContext->IsVulkan() && !vulkanSamplerName.empty())
     {
         const RESOURCE_DIMENSION eResDim = psContext->psShader->aeResourceDims[psInst->asOperands[2].ui32RegisterNumber];
         std::string smpType = GetSamplerType(psContext, eResDim, psInst->asOperands[2].ui32RegisterNumber);
@@ -999,12 +989,15 @@ void ToGLSL::GetResInfoData(Instruction* psInst, int index, int destElem)
     {
         std::string vulkanSamplerName = GetVulkanDummySamplerName();
 
-        const RESOURCE_DIMENSION eResDim = psContext->psShader->aeResourceDims[psInst->asOperands[2].ui32RegisterNumber];
-        std::string smpType = GetSamplerType(psContext, eResDim, psInst->asOperands[2].ui32RegisterNumber);
-        std::ostringstream oss;
-        oss << smpType;
-        oss << "(" << texName << ", " << vulkanSamplerName << ")";
-        texName = oss.str();
+        if (!vulkanSamplerName.empty())
+        {
+            const RESOURCE_DIMENSION eResDim = psContext->psShader->aeResourceDims[psInst->asOperands[2].ui32RegisterNumber];
+            std::string smpType = GetSamplerType(psContext, eResDim, psInst->asOperands[2].ui32RegisterNumber);
+            std::ostringstream oss;
+            oss << smpType;
+            oss << "(" << texName << ", " << vulkanSamplerName << ")";
+            texName = oss.str();
+        }
     }
 
     psContext->AddIndentation();
@@ -1235,7 +1228,10 @@ void ToGLSL::TranslateTextureSample(Instruction* psInst,
     AddAssignToDest(psDest, dataType, psSrcTex->GetNumSwizzleElements(), psInst->ui32PreciseMask, &numParenthesis);
 
     // GLSL doesn't have textureLod() for 2d shadow samplers, we'll have to use grad instead. In that case assume LOD 0.
-    bool needsLodWorkaround = (eResDim == RESOURCE_DIMENSION_TEXTURE2DARRAY) && (ui32Flags & TEXSMP_FLAG_DEPTHCOMPARE);
+    const bool cubeShadowLod = psContext->IsVulkan() && eResDim == RESOURCE_DIMENSION_TEXTURECUBE &&
+        (ui32Flags & TEXSMP_FLAG_DEPTHCOMPARE) && (ui32Flags & TEXSMP_FLAG_FIRSTLOD);
+    bool needsLodWorkaround = ((eResDim == RESOURCE_DIMENSION_TEXTURE2DARRAY) &&
+        (ui32Flags & TEXSMP_FLAG_DEPTHCOMPARE)) || cubeShadowLod;
     const bool needsLodWorkaroundES2 = (psContext->psShader->eTargetLanguage == LANG_ES_100 && psContext->psShader->eShaderType == PIXEL_SHADER && (ui32Flags & TEXSMP_FLAG_DEPTHCOMPARE));
 
     // Workaround for switch for OPCODE_SAMPLE_C_LZ, in particular sampler2dArrayShadow.SampleCmpLevelZero().
@@ -1310,7 +1306,7 @@ void ToGLSL::TranslateTextureSample(Instruction* psInst,
     // Add LOD/grad parameters based on the flags
     if (needsLodWorkaround)
     {
-        bcatcstr(glsl, ", vec2(0.0, 0.0), vec2(0.0, 0.0)");
+        bcatcstr(glsl, cubeShadowLod ? ", vec3(0.0), vec3(0.0)" : ", vec2(0.0), vec2(0.0)");
     }
     else if (ui32Flags & TEXSMP_FLAG_LOD)
     {
@@ -4734,12 +4730,15 @@ void ToGLSL::TranslateInstruction(Instruction* psInst, bool isEmbedded /* = fals
             {
                 std::string vulkanSamplerName = GetVulkanDummySamplerName();
 
-                const RESOURCE_DIMENSION eResDim = psContext->psShader->aeResourceDims[psInst->asOperands[2].ui32RegisterNumber];
-                std::string smpType = GetSamplerType(psContext, eResDim, psInst->asOperands[2].ui32RegisterNumber);
-                std::ostringstream oss;
-                oss << smpType;
-                oss << "(" << texName << ", " << vulkanSamplerName << ")";
-                texName = oss.str();
+                if (!vulkanSamplerName.empty())
+                {
+                    const RESOURCE_DIMENSION eResDim = psContext->psShader->aeResourceDims[psInst->asOperands[2].ui32RegisterNumber];
+                    std::string smpType = GetSamplerType(psContext, eResDim, psInst->asOperands[2].ui32RegisterNumber);
+                    std::ostringstream oss;
+                    oss << smpType;
+                    oss << "(" << texName << ", " << vulkanSamplerName << ")";
+                    texName = oss.str();
+                }
             }
             bcatcstr(glsl, texName.c_str());
             bcatcstr(glsl, ")");
